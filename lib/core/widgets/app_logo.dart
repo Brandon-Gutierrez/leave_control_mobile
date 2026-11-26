@@ -2,8 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_colors.dart';
 
-/// Logo de la app: Comteco con la insignia roja de salida y retorno, sin fondo
-/// (el mismo del ícono de la aplicación).
+/// Logo de la app: la C de Comteco en blanco, con la insignia de salida y
+/// retorno, sobre un cuadro rojo redondeado (el diseño del ícono de la
+/// aplicación). Se genera con tool/generate_icons.ps1.
 class AppLogo extends StatelessWidget {
   final double size;
 
