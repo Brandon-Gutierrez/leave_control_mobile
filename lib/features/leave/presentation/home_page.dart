@@ -349,11 +349,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return range == null ? 'Hoy aún no has salido' : '$when no saliste';
     }
     final times = exits == 1 ? '1 vez' : '$exits veces';
+    // Los minutos son los de Comteco: una salida suma su tiempo cuando
+    // Comteco registra su retorno. Mientras la persona sigue fuera, la salida
+    // en curso no entra en el total (su tiempo corre en la tarjeta de estado).
     final minutes = stat.minutes;
-    final away = minutes == null
-        ? ''
-        : ' · ${DateText.duration(minutes)} fuera '
-              '${range == null && _isLeave ? 'hasta ahora' : 'en total'}';
+    final stillOut = range == null && _isLeave;
+    final String away;
+    if (minutes == null || (stillOut && minutes == 0)) {
+      away = '';
+    } else if (stillOut) {
+      away = ' · ${DateText.duration(minutes)} fuera sin la salida actual';
+    } else {
+      away = ' · ${DateText.duration(minutes)} fuera en total';
+    }
     return '$when saliste $times$away';
   }
 

@@ -501,8 +501,10 @@ void main() {
     expect(find.text('Estás fuera'), findsOneWidget);
     expect(find.text('Desde las 10:30 · Prado'), findsOneWidget);
     expect(find.text('01:30:00'), findsOneWidget);
+    // Los minutos son los de Comteco (salidas ya cerradas): la salida en
+    // curso no suma hasta que Comteco registre su retorno.
     expect(
-      find.text('Hoy saliste 1 vez · 1 h 30 min fuera hasta ahora'),
+      find.text('Hoy saliste 1 vez · 1 h 30 min fuera sin la salida actual'),
       findsOneWidget,
     );
     // Tarjeta de la salida: sigue fuera y qué hacer.
@@ -512,6 +514,28 @@ void main() {
       find.text('Escanea el QR del predio para registrar tu retorno.'),
       findsOneWidget,
     );
+
+    await _tearDownTimers(tester);
+  });
+
+  testWidgets('HomePage: la única salida en curso no suma minutos (son de '
+      'Comteco, al registrar el retorno)', (tester) async {
+    phone(tester);
+    final api = FakeLeaveService(
+      leaveStatusResponse: {
+        'name': 'Juan Pérez',
+        'isLeave': true,
+        'dateLeave': DateTime(2026, 11, 19, 10, 30).toIso8601String(),
+        'reason': 'Trámite bancario',
+        'stats': {
+          'day': {'exits': 1, 'minutes': 0},
+        },
+      },
+    );
+    await pumpHome(tester, api);
+
+    expect(find.text('Hoy saliste 1 vez'), findsOneWidget);
+    expect(find.textContaining('min fuera'), findsNothing);
 
     await _tearDownTimers(tester);
   });
