@@ -104,7 +104,10 @@ class LeaveService {
     try {
       response = await _dio.post(
         ApiRoutes.qrScan,
-        data: {'qrData': qrData, ...location.toJson()},
+        data: {
+          'qrData': qrData,
+          ...location.toJson(clockOffset: _apiClient.clockOffset),
+        },
         options: ApiResponses.acceptAnyStatus,
       );
     } on DioException catch (e) {
@@ -163,7 +166,7 @@ class LeaveService {
           'leaveTicket': leaveTicket,
           'namePremise': namePremise,
           'nameReason': nameReason,
-          ...location.toJson(),
+          ...location.toJson(clockOffset: _apiClient.clockOffset),
         },
         options: ApiResponses.acceptAnyStatus,
       );

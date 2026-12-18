@@ -1,12 +1,13 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-/// Almacenamiento seguro del teléfono. Solo guarda el identificador del
-/// dispositivo: la sesión vive en las cookies y el nombre, el rol y el estado
-/// de la persona los entrega el servidor en cada pantalla, así que no se
-/// guardan copias de datos personales (ni el token de Comteco) en el teléfono.
+/// Guarda el identificador del dispositivo y si ya se solicitó la ubicación.
+/// El teléfono conserva el permiso real y el servidor entrega los datos de la
+/// persona en cada pantalla.
 class StorageService {
   final _storage = const FlutterSecureStorage();
   static const _keyDeviceId = 'device_id';
+  static const _keyLocationPermissionRequested =
+      'location_permission_requested';
 
   /// Claves de versiones anteriores, que guardaban el token de Comteco, el
   /// nombre y el item de la persona.
@@ -28,5 +29,13 @@ class StorageService {
   //Guardar el identificador de dispositivo generado la primera vez
   Future<void> saveDeviceId(String deviceId) async {
     await _storage.write(key: _keyDeviceId, value: deviceId);
+  }
+
+  Future<bool> hasRequestedLocationPermission() async {
+    return await _storage.read(key: _keyLocationPermissionRequested) == 'true';
+  }
+
+  Future<void> rememberLocationPermissionRequest() async {
+    await _storage.write(key: _keyLocationPermissionRequested, value: 'true');
   }
 }

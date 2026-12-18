@@ -30,7 +30,7 @@ class LocationStatusPill extends StatelessWidget {
       ),
       LocationReadiness.off => (
         const Color(0xE6B71C1C),
-        'Activa la ubicación del teléfono',
+        'GPS o permiso de ubicación desactivado',
         const Icon(Icons.location_off_rounded, size: 16, color: Colors.white),
       ),
     };

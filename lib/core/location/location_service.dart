@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 
+import '../storage/storage_service.dart';
+
 /// Ubicación capturada con las señales que el servidor usa para validarla.
 class LocationProof {
   final double latitude;
@@ -27,11 +29,11 @@ class LocationProof {
     required this.vpnDetected,
   });
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson({Duration clockOffset = Duration.zero}) => {
     'latitude': latitude,
     'longitude': longitude,
     'accuracy_m': accuracyMeters < 0.1 ? 0.1 : accuracyMeters,
-    'location_timestamp': capturedAt.toUtc().toIso8601String(),
+    'location_timestamp': capturedAt.toUtc().add(clockOffset).toIso8601String(),
     'is_mocked': isMocked,
     'vpn_detected': vpnDetected,
   };
@@ -52,7 +54,8 @@ enum LocationReadiness {
 /// Se lanza cuando no se puede obtener una ubicación confiable.
 class LocationException implements Exception {
   final String message;
-  LocationException(this.message);
+  final bool gpsDisabled;
+  LocationException(this.message, {this.gpsDisabled = false});
 
   @override
   String toString() => message;
@@ -107,10 +110,9 @@ class PositionFeed {
         latest = position;
         _updates.add(position);
       },
-      // Un fallo (p. ej. GPS apagado) no rompe nada: el flujo se reabre en el
-      // siguiente keepAlive.
-      onError: (_) {},
-      onDone: () => _subscription = null,
+      // La siguiente solicitud vuelve a abrir el flujo si falló el proveedor.
+      onError: (_) => stop(),
+      onDone: stop,
     );
     _idleTimer?.cancel();
     _idleTimer = Timer(idleTimeout, stop);
@@ -129,6 +131,9 @@ class PositionFeed {
 class LocationService {
   /// Precisión con la que se deja de esperar (el servidor rechaza más de 30 m).
   static const goodAccuracyMeters = 30.0;
+  static const _maxClockLead = Duration(seconds: 5);
+  static final _storage = StorageService();
+  static Future<bool>? _permissionCheck;
 
   final PositionFeed _feed;
   final DateTime Function() _now;
@@ -148,48 +153,71 @@ class LocationService {
     DateTime Function()? now,
     Future<bool> Function()? canUseLocation,
     this.maxWait = const Duration(seconds: 15),
-    this.maxReadingAge = const Duration(seconds: 15),
+    this.maxReadingAge = const Duration(seconds: 5),
   }) : _feed = feed ?? PositionFeed.shared,
        _now = now ?? DateTime.now,
        _canUseLocation = canUseLocation ?? _systemCanUseLocation;
 
   static Future<bool> _systemCanUseLocation() async {
     if (!await Geolocator.isLocationServiceEnabled()) return false;
-    final permission = await Geolocator.checkPermission();
-    return permission != LocationPermission.denied &&
-        permission != LocationPermission.deniedForever;
+    return _isGranted(await Geolocator.checkPermission());
   }
 
-  /// Clave de NSLocationTemporaryUsageDescriptionDictionary (ios/Runner/Info.plist).
-  static const _fullAccuracyPurposeKey = 'PremiseValidation';
+  static bool _isGranted(LocationPermission permission) =>
+      permission == LocationPermission.whileInUse ||
+      permission == LocationPermission.always;
+
+  static Future<bool> _hasPermissionForCapture() async {
+    final pending = _permissionCheck;
+    if (pending != null) return pending;
+
+    final check = _checkOrRequestPermission();
+    _permissionCheck = check;
+    try {
+      return await check;
+    } finally {
+      _permissionCheck = null;
+    }
+  }
+
+  static Future<bool> _checkOrRequestPermission() async {
+    final permission = await Geolocator.checkPermission();
+    if (await _storage.hasRequestedLocationPermission()) {
+      return _isGranted(permission);
+    }
+
+    if (permission == LocationPermission.unableToDetermine) return false;
+    // Adopta también el permiso concedido con una versión anterior de la app.
+    await _storage.rememberLocationPermissionRequest();
+    if (permission == LocationPermission.denied) {
+      return _isGranted(await Geolocator.requestPermission());
+    }
+    return _isGranted(permission);
+  }
 
   /// iOS no informa de VPN a través de connectivity_plus: se consulta al código nativo.
   static const _vpnChannel = MethodChannel('control_input_output/vpn');
 
-  Future<LocationProof> capture() async {
+  Future<void> ensureAccess() async {
     if (!await Geolocator.isLocationServiceEnabled()) {
       throw LocationException(
         'Activa la ubicación (GPS) de tu teléfono para continuar.',
+        gpsDisabled: true,
       );
     }
 
-    var permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-    if (permission == LocationPermission.denied) {
+    if (!await _hasPermissionForCapture()) {
       throw LocationException(
-        'Necesitamos el permiso de ubicación para validar que estás en el predio.',
-      );
-    }
-    if (permission == LocationPermission.deniedForever) {
-      throw LocationException(
-        'El permiso de ubicación está bloqueado. Actívalo en los ajustes del teléfono.',
+        'En los ajustes de Salidas Temporales, permite la ubicación mientras usas la app.',
       );
     }
 
     await _ensurePreciseLocation();
+  }
 
+  Future<LocationProof> capture() async {
+    final startedAt = _now();
+    await ensureAccess();
     final vpn = await _isVpnActive();
     if (vpn) {
       throw LocationException(
@@ -197,7 +225,7 @@ class LocationService {
       );
     }
 
-    final position = await acquirePosition();
+    final position = await acquirePosition(since: startedAt);
 
     if (position.isMocked) {
       throw LocationException(
@@ -243,6 +271,7 @@ class LocationService {
     Timer? ticker;
     LocationReadiness? last;
     var checking = false;
+    var available = false;
 
     void emit(LocationReadiness value) {
       if (controller.isClosed || value == last) return;
@@ -252,9 +281,7 @@ class LocationService {
 
     LocationReadiness fromFeed() {
       final p = _feed.latest;
-      final fresh =
-          p != null && _now().difference(p.timestamp) <= maxReadingAge;
-      return fresh && p.accuracy <= goodAccuracyMeters
+      return p != null && _isFresh(p) && p.accuracy <= goodAccuracyMeters
           ? LocationReadiness.ready
           : LocationReadiness.searching;
     }
@@ -263,8 +290,8 @@ class LocationService {
       if (checking) return;
       checking = true;
       try {
-        final on = await warmUp();
-        emit(on ? fromFeed() : LocationReadiness.off);
+        available = await warmUp();
+        emit(available ? fromFeed() : LocationReadiness.off);
       } finally {
         checking = false;
       }
@@ -272,7 +299,9 @@ class LocationService {
 
     controller = StreamController<LocationReadiness>(
       onListen: () {
-        updates = _feed.updates.listen((_) => emit(fromFeed()));
+        updates = _feed.updates.listen((_) {
+          if (available) emit(fromFeed());
+        });
         ticker = Timer.periodic(every, (_) => refresh());
         refresh();
       },
@@ -284,30 +313,32 @@ class LocationService {
     return controller.stream;
   }
 
+  bool _isFresh(Position position) {
+    final age = _now().difference(position.timestamp);
+    return age >= -_maxClockLead && age <= maxReadingAge;
+  }
+
   /// Espera una lectura reciente y precisa (≤ [goodAccuracyMeters]) hasta
   /// [maxWait]. Pasado ese tiempo usa la mejor lectura reciente que haya, para
   /// que el servidor decida con lo que se tiene. Descarta lecturas viejas.
-  Future<Position> acquirePosition() async {
+  Future<Position> acquirePosition({DateTime? since}) async {
     _feed.keepAlive();
 
     final done = Completer<void>();
-    Position? best; // la más precisa entre las recientes
-    Position? lastLive; // la última recibida mientras se esperaba
+    final candidates = <Position>[];
 
-    bool isFresh(Position p) => _now().difference(p.timestamp) <= maxReadingAge;
-
-    void consider(Position p, {required bool live}) {
-      if (live) lastLive = p;
-      if (!isFresh(p)) return;
-      if (best == null || p.accuracy < best!.accuracy) best = p;
+    void consider(Position p) {
+      if (since != null && p.timestamp.isBefore(since)) return;
+      if (!_isFresh(p)) return;
+      candidates.add(p);
       if (p.accuracy <= goodAccuracyMeters && !done.isCompleted) {
         done.complete();
       }
     }
 
     final cached = _feed.latest;
-    if (cached != null) consider(cached, live: false);
-    final subscription = _feed.updates.listen((p) => consider(p, live: true));
+    if (cached != null) consider(cached);
+    final subscription = _feed.updates.listen(consider);
     final timer = Timer(maxWait, () {
       if (!done.isCompleted) done.complete();
     });
@@ -318,37 +349,32 @@ class LocationService {
       await subscription.cancel();
     }
 
-    // Sin lecturas "recientes" (p. ej. reloj del teléfono desfasado) se usa la
-    // última que llegó en vivo; la guardada de antes nunca se usa.
-    final result = best ?? lastLive;
-    if (result == null) {
+    // Incluso una lectura válida al inicio puede vencer mientras esperamos.
+    candidates.removeWhere((position) => !_isFresh(position));
+    if (candidates.isEmpty) {
       throw LocationException(
         'No se pudo obtener tu ubicación. Sal a un lugar abierto e intenta nuevamente.',
       );
     }
-    return result;
+    return candidates.reduce(
+      (best, p) => p.accuracy < best.accuracy ? p : best,
+    );
   }
 
-  /// En iOS la persona puede conceder solo la ubicación aproximada (cientos de
-  /// metros), que el servidor rechazaría sin explicar por qué: se pide la
-  /// precisa y, si la rechaza, se avisa. En Android siempre es precisa.
+  /// Android e iOS permiten conceder solo la ubicación aproximada.
   Future<void> _ensurePreciseLocation() async {
+    final LocationAccuracyStatus accuracy;
     try {
-      if (await Geolocator.getLocationAccuracy() ==
-          LocationAccuracyStatus.precise) {
-        return;
-      }
-      final granted = await Geolocator.requestTemporaryFullAccuracy(
-        purposeKey: _fullAccuracyPurposeKey,
-      );
-      if (granted == LocationAccuracyStatus.precise) return;
+      accuracy = await Geolocator.getLocationAccuracy();
     } catch (_) {
       // Si no se puede consultar, se sigue: el servidor valida la precisión.
       return;
     }
-    throw LocationException(
-      'Activa la ubicación precisa para esta app en los ajustes del teléfono y vuelve a intentar.',
-    );
+    if (accuracy == LocationAccuracyStatus.reduced) {
+      throw LocationException(
+        'Activa la ubicación precisa para esta app en los ajustes del teléfono y vuelve a intentar.',
+      );
+    }
   }
 
   Future<bool> _isVpnActive() async {

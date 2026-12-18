@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -23,6 +26,10 @@ class ApiClient {
   PersistCookieJar? _cookieJar;
   CookieManager? _cookieManager;
   final DeviceService _deviceService = DeviceService();
+  Duration _clockOffset = Duration.zero;
+
+  Duration get clockOffset => _clockOffset;
+  DateTime serverNow() => DateTime.now().add(_clockOffset);
 
   static final ApiClient _instance = ApiClient._internal();
 
@@ -44,13 +51,44 @@ class ApiClient {
       ),
     );
 
+    if (ApiConfig.trustedCertificate.isNotEmpty) {
+      final context = SecurityContext(withTrustedRoots: false)
+        ..setTrustedCertificatesBytes(
+          base64Decode(ApiConfig.trustedCertificate),
+        );
+      dio.httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () => HttpClient(context: context),
+      );
+    }
+
     // El backend exige el encabezado DeviceId en TODAS las peticiones (no
     // solo en el login): cada cuenta queda vinculada a un único teléfono.
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
           options.headers['DeviceId'] = await _deviceService.getDeviceId();
+          options.extra['sentAt'] = DateTime.now().toUtc();
           handler.next(options);
+        },
+        onResponse: (response, handler) {
+          // La API valida la hora del GPS y emite el vencimiento del QR
+          // con su propio reloj. Aprovechamos sus respuestas HTTPS.
+          final sentAt = response.requestOptions.extra['sentAt'];
+          final dates = response.headers[HttpHeaders.dateHeader];
+          if (sentAt is DateTime &&
+              response.realUri.scheme == 'https' &&
+              response.realUri.origin == Uri.parse(ApiConfig.baseUrl).origin &&
+              dates != null &&
+              dates.length == 1 &&
+              response.headers[HttpHeaders.ageHeader] == null) {
+            final offset = measureClockOffset(
+              dates.single,
+              sentAt,
+              DateTime.now().toUtc(),
+            );
+            if (offset != null) _clockOffset = offset;
+          }
+          handler.next(response);
         },
       ),
     );
@@ -92,5 +130,20 @@ class ApiClient {
   Future<void> clearSession() async {
     await ready;
     await _cookieJar?.deleteAll();
+  }
+}
+
+/// Estima el desfase a mitad del viaje de red. Las respuestas lentas o con
+/// fecha inválida no reemplazan la última medición válida.
+Duration? measureClockOffset(String date, DateTime sent, DateTime received) {
+  final elapsed = received.difference(sent);
+  if (elapsed.isNegative || elapsed > const Duration(seconds: 5)) return null;
+  try {
+    final midpoint = sent.add(elapsed ~/ 2);
+    return HttpDate.parse(date).difference(midpoint);
+  } on HttpException {
+    return null;
+  } on FormatException {
+    return null;
   }
 }

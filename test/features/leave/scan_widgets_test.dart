@@ -46,18 +46,22 @@ void main() {
       expect(find.text('Buscando ubicación…'), findsOneWidget);
     });
 
-    testWidgets('pide activar la ubicación si no está disponible', (
-      tester,
-    ) async {
-      await _pump(
-        tester,
-        const Center(
-          child: LocationStatusPill(readiness: LocationReadiness.off),
-        ),
-      );
+    testWidgets(
+      'avisa si el GPS o el permiso de ubicación no está disponible',
+      (tester) async {
+        await _pump(
+          tester,
+          const Center(
+            child: LocationStatusPill(readiness: LocationReadiness.off),
+          ),
+        );
 
-      expect(find.text('Activa la ubicación del teléfono'), findsOneWidget);
-    });
+        expect(
+          find.text('GPS o permiso de ubicación desactivado'),
+          findsOneWidget,
+        );
+      },
+    );
 
     testWidgets('cambia de estado sin errores', (tester) async {
       Widget pill(LocationReadiness r) =>

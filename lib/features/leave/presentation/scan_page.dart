@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../../core/location/location_service.dart';
+import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/app_popup.dart';
@@ -16,20 +17,25 @@ import 'widgets/location_status_pill.dart';
 import 'widgets/scan_overlay.dart';
 
 class ScanPage extends StatefulWidget {
-  const ScanPage({super.key});
+  const ScanPage({super.key, this.leaveService, this.controller});
+
+  final LeaveService? leaveService;
+  final MobileScannerController? controller;
 
   @override
   State<ScanPage> createState() => _ScanPageState();
 }
 
-class _ScanPageState extends State<ScanPage> {
-  final MobileScannerController _scannerController = MobileScannerController(
-    detectionSpeed: DetectionSpeed.noDuplicates,
-  );
-  final LeaveService _leaveService = LeaveService();
+class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
+  late final _scannerController =
+      widget.controller ??
+      MobileScannerController(formats: const [BarcodeFormat.qrCode]);
+  late final _leaveService = widget.leaveService ?? LeaveService();
   final LocationService _locationService = LocationService();
 
   bool _isProcessing = false;
+  String? _scanError;
+  bool _foreground = true;
 
   /// Estado de la ubicación; null hasta la primera comprobación.
   LocationReadiness? _readiness;
@@ -38,6 +44,7 @@ class _ScanPageState extends State<ScanPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // Enciende el GPS y lo mantiene encendido mientras el escáner está abierto:
     // al escanear, la lectura precisa ya suele estar lista y la validación de
     // ubicación no falla la primera vez. El aviso de abajo refleja su estado.
@@ -47,39 +54,63 @@ class _ScanPageState extends State<ScanPage> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (!_foreground && _scannerController.value.isRunning) {
+      unawaited(_scannerController.stop());
+    } else if (_foreground &&
+        !_isProcessing &&
+        _scannerController.value.hasCameraPermission &&
+        !_scannerController.value.isStarting) {
+      unawaited(_scannerController.start());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _readinessSub?.cancel();
     _scannerController.dispose();
     super.dispose();
   }
 
+  void _showScanError(String message) {
+    if (!mounted) return;
+    // La vista previa vuelve enseguida. La lectura queda bloqueada hasta
+    // que la persona decida reintentar, incluso si el predio rota el QR.
+    setState(() {
+      _scanError = message;
+      _isProcessing = false;
+    });
+    if (_foreground) unawaited(_scannerController.start());
+  }
+
   void _onDetect(BarcodeCapture capture) async {
-    if (_isProcessing) return;
+    if (!mounted ||
+        !_foreground ||
+        _isProcessing ||
+        _scanError != null ||
+        !TickerMode.valuesOf(context).enabled ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
 
     final List<Barcode> barcodes = capture.barcodes;
     if (barcodes.isEmpty || barcodes.first.rawValue == null) return;
 
     final String qrData = barcodes.first.rawValue!;
 
-    void handleError(String message) {
-      showErrorPopup(context, message);
-      _scannerController.start();
-      setState(() {
-        _isProcessing = false;
-      });
-    }
+    if (qrData.trim().isEmpty) return;
 
     setState(() {
       _isProcessing = true;
     });
 
-    await _scannerController.stop();
-
     try {
+      await _scannerController.stop();
+      if (!mounted) return;
       final scan = await _leaveService.scanQr(qrData);
       if (!mounted) return;
-
-      showSuccessPopup(context, scan.message);
 
       if (scan.showsReasons) {
         // El servidor devuelve un comprobante (leaveTicket) distinto del QR
@@ -88,11 +119,12 @@ class _ScanPageState extends State<ScanPage> {
         final leaveTicket = scan.leaveTicket;
         final ticketExpiresAt = scan.leaveTicketExpiresAt;
         if (leaveTicket == null || leaveTicket.isEmpty) {
-          handleError(
+          _showScanError(
             'No se pudo iniciar la selección de motivo. Vuelva a escanear.',
           );
           return;
         }
+        showSuccessPopup(context, scan.message);
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(
@@ -100,10 +132,12 @@ class _ScanPageState extends State<ScanPage> {
               qrData: qrData,
               leaveTicket: leaveTicket,
               ticketExpiresAt: ticketExpiresAt,
+              clock: ApiClient().serverNow,
             ),
           ),
         );
       } else {
+        showSuccessPopup(context, scan.message);
         Navigator.pushAndRemoveUntil(
           context,
           MaterialPageRoute(builder: (context) => const HomePage()),
@@ -111,9 +145,9 @@ class _ScanPageState extends State<ScanPage> {
         );
       }
     } on ApiRequestException catch (e) {
-      if (mounted) handleError(e.message);
+      _showScanError(e.message);
     } on LocationException catch (e) {
-      if (mounted) handleError(e.message);
+      _showScanError(e.message);
     } on SessionExpiredException catch (e) {
       if (!mounted) return;
       showErrorPopup(context, e.message);
@@ -123,9 +157,7 @@ class _ScanPageState extends State<ScanPage> {
         (route) => false,
       );
     } catch (e) {
-      if (mounted) {
-        handleError('Ocurrió un error al procesar el QR.');
-      }
+      _showScanError('Ocurrió un error al procesar el QR.');
     }
   }
 
@@ -135,77 +167,126 @@ class _ScanPageState extends State<ScanPage> {
     // Marco del escáner proporcional al teléfono
     final frameSize = (mediaQuery.size.shortestSide * 0.7).clamp(200.0, 320.0);
 
-    return Scaffold(
-      backgroundColor:
-          AppColors.darkText, // Fondo oscuro para resaltar la cámara
-      body: ValueListenableBuilder<MobileScannerState>(
-        valueListenable: _scannerController,
-        builder: (context, state, child) {
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              //CAMARA
-              MobileScanner(
-                controller: _scannerController,
-                onDetect: _onDetect,
-              ),
-              //MARCO DE ESCANEO
-              ScanOverlay(frameSize: frameSize),
+    return PopScope(
+      canPop: !_isProcessing,
+      child: Scaffold(
+        backgroundColor:
+            AppColors.darkText, // Fondo oscuro para resaltar la cámara
+        body: ValueListenableBuilder<MobileScannerState>(
+          valueListenable: _scannerController,
+          builder: (context, state, child) {
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                //CAMARA
+                MobileScanner(
+                  controller: _scannerController,
+                  onDetect: _onDetect,
+                ),
+                //MARCO DE ESCANEO
+                ScanOverlay(frameSize: frameSize),
 
-              //ESTADO DE LA CAMARA
-              if (state.error != null)
-                _buildCameraError(state.error!)
-              else if (!state.isInitialized)
-                _buildCameraStarting(),
+                //ESTADO DE LA CAMARA
+                if (state.error != null)
+                  _buildCameraError(state.error!)
+                else if (!state.isInitialized)
+                  _buildCameraStarting(),
 
-              //PROCESAMIENTO DEL QR
-              if (state.isInitialized && _isProcessing) _buildProcessing(),
+                //PROCESAMIENTO DEL QR
+                if (_isProcessing) _buildProcessing(),
 
-              //UBICACION Y TEXTO INFERIOR
-              if (!_isProcessing && state.isInitialized)
-                Positioned(
-                  bottom: mediaQuery.padding.bottom + 40,
-                  left: 24,
-                  right: 24,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      LocationStatusPill(readiness: _readiness),
-                      const SizedBox(height: 12),
-                      Container(
-                        constraints: const BoxConstraints(maxWidth: 420),
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 14,
-                          horizontal: 18,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: const Text(
-                          'Apunta el código QR dentro del marco',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
+                //UBICACION Y TEXTO INFERIOR
+                if (_scanError != null && state.error == null)
+                  _buildScanError(_scanError!, state.isRunning)
+                else if (!_isProcessing &&
+                    state.isInitialized &&
+                    state.error == null)
+                  Positioned(
+                    bottom: mediaQuery.padding.bottom + 40,
+                    left: 24,
+                    right: 24,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        LocationStatusPill(readiness: _readiness),
+                        const SizedBox(height: 12),
+                        Container(
+                          constraints: const BoxConstraints(maxWidth: 420),
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 14,
+                            horizontal: 18,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: const Text(
+                            'Apunta el código QR dentro del marco',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
 
-              //BARRA SUPERIOR (siempre encima de lo demás)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: SafeArea(child: _buildTopBar(state)),
-              ),
-            ],
-          );
-        },
+                //BARRA SUPERIOR (siempre encima de lo demás)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: SafeArea(child: _buildTopBar(state)),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildScanError(String message, bool running) {
+    return SafeArea(
+      minimum: const EdgeInsets.fromLTRB(20, 76, 20, 24),
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: SingleChildScrollView(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 420),
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'No se pudo completar la solicitud',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
+                ),
+                const SizedBox(height: 8),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(message, textAlign: TextAlign.center),
+                ),
+                const SizedBox(height: 16),
+                AppPrimaryButton(
+                  label: 'Volver a escanear',
+                  icon: Icons.qr_code_scanner,
+                  onPressed: running
+                      ? () => setState(() => _scanError = null)
+                      : null,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -220,7 +301,7 @@ class _ScanPageState extends State<ScanPage> {
             tooltip: 'Volver',
             icon: Icons.chevron_left_rounded,
             iconSize: 28,
-            onTap: () => Navigator.pop(context),
+            onTap: _isProcessing ? null : () => Navigator.pop(context),
           ),
           const Text(
             'Escanear QR',
@@ -237,7 +318,7 @@ class _ScanPageState extends State<ScanPage> {
             icon: state.torchState == TorchState.on
                 ? Icons.flashlight_on_rounded
                 : Icons.flashlight_off_rounded,
-            onTap: state.isInitialized
+            onTap: state.isRunning && !_isProcessing
                 ? () => _scannerController.toggleTorch()
                 : null,
           ),

@@ -273,6 +273,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _goToScan() async {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (context) => const ScanPage()),
