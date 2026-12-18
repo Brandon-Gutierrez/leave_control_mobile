@@ -6,10 +6,13 @@ import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../config/api_config.dart';
+import '../config/api_routes.dart';
 import '../storage/device_service.dart';
+import 'api_exceptions.dart';
 
 /// Cliente HTTP único de la app. Guarda la cookie de sesión de Laravel en
 /// disco (no solo en memoria): si no se persiste, cada reinicio de la app
@@ -66,7 +69,24 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          options.headers['DeviceId'] = await _deviceService.getDeviceId();
+          try {
+            options.headers['DeviceId'] = await _deviceService.getDeviceId();
+          } catch (error) {
+            final operation =
+                error is PlatformException && error.message == 'write'
+                ? 'guardar'
+                : 'leer';
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                error: ApiRequestException(
+                  'No se pudo $operation el identificador seguro del teléfono. '
+                  'Desbloquea el teléfono y vuelve a intentarlo.',
+                ),
+              ),
+            );
+            return;
+          }
           options.extra['sentAt'] = DateTime.now().toUtc();
           handler.next(options);
         },
@@ -99,14 +119,26 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
+          if (options.path == ApiRoutes.deviceCode) {
+            handler.next(options);
+            return;
+          }
           await ready;
           unawaited(_cookieManager!.onRequest(options, handler));
         },
         onResponse: (response, handler) async {
+          if (response.requestOptions.path == ApiRoutes.deviceCode) {
+            handler.next(response);
+            return;
+          }
           await ready;
           unawaited(_cookieManager!.onResponse(response, handler));
         },
         onError: (error, handler) async {
+          if (error.requestOptions.path == ApiRoutes.deviceCode) {
+            handler.next(error);
+            return;
+          }
           await ready;
           unawaited(_cookieManager!.onError(error, handler));
         },
@@ -123,7 +155,7 @@ class ApiClient {
       storage: FileStorage('${dir.path}/.cookies/'),
     );
     _cookieJar = cookieJar;
-    _cookieManager = CookieManager(cookieJar);
+    _cookieManager = CookieManager(cookieJar, ignoreInvalidCookies: true);
   }
 
   /// Elimina la cookie de sesión guardada.

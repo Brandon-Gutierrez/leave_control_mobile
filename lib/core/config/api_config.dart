@@ -4,7 +4,7 @@ abstract final class ApiConfig {
   /// flutter run --dart-define=API_BASE_URL=https://mi-api
   static const String baseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'https://comtecoticket.duckdns.org:8443',
+    defaultValue: 'https://salidas.comteco.com.bo',
   );
 
   /// Certificado público PEM en Base64 para las compilaciones que lo requieren.

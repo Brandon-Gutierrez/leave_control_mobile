@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import '../../../core/config/api_routes.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_responses.dart';
+import '../../../core/notifications/leave_reminders.dart';
 import '../../../core/storage/storage_service.dart';
 import '../models/account_info.dart';
 
@@ -67,7 +68,10 @@ class AuthService {
       throw ApiResponses.networkError(e);
     }
     if (response.statusCode == 200 && response.data is Map) return true;
-    if (response.statusCode == 401 || response.statusCode == 403) return false;
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      await LeaveReminders.clear();
+      return false;
+    }
     throw ApiResponses.responseError(
       response,
       'No se pudo comprobar tu sesión. Intenta de nuevo.',
@@ -113,5 +117,6 @@ class AuthService {
     } catch (_) {
       // No debe impedir volver al login aunque falle el borrado local.
     }
+    await LeaveReminders.clear();
   }
 }

@@ -7,14 +7,23 @@ import 'storage_service.dart';
 /// empleado a este dispositivo (ver AuthController::login).
 class DeviceService {
   final StorageService _storageService;
+  Future<String>? _pending;
 
   DeviceService({StorageService? storageService})
     : _storageService = storageService ?? StorageService();
 
   /// Devuelve el identificador guardado o genera uno nuevo la primera vez.
-  Future<String> getDeviceId() async {
+  Future<String> getDeviceId() {
+    // Dos consultas simultáneas en una instalación limpia deben usar el mismo ID.
+    return _pending ??= _readOrCreate().whenComplete(() => _pending = null);
+  }
+
+  Future<String> _readOrCreate() async {
     final existing = await _storageService.getDeviceId();
-    if (existing != null && existing.length >= 16) return existing;
+    // Nunca enviar texto de error ni caracteres inválidos como cabecera HTTP.
+    if (existing != null && RegExp(r'^[!-~]{16,255}$').hasMatch(existing)) {
+      return existing;
+    }
 
     final generated = _generate();
     await _storageService.saveDeviceId(generated);

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:control_input_output/core/network/api_client.dart';
 import 'package:control_input_output/core/network/api_exceptions.dart';
+import 'package:control_input_output/core/network/api_responses.dart';
 import 'package:control_input_output/features/auth/data/auth_service.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
@@ -68,6 +69,17 @@ void main() {
   }
 
   group('login', () {
+    test('informa que el servidor es inaccesible en la red actual', () {
+      final error = ApiResponses.networkError(
+        DioException.connectionError(
+          requestOptions: RequestOptions(path: '/api/auth/login'),
+          reason: 'Failed host lookup',
+        ),
+      );
+
+      expect(error.message, contains('servidor de COMTECO'));
+    });
+
     test(
       'solo un 401 del servidor se muestra como credenciales incorrectas',
       () async {

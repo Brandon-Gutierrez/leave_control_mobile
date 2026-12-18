@@ -5,6 +5,7 @@ import '../../../core/location/location_service.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
 import '../../../core/network/api_responses.dart';
+import '../../../core/notifications/leave_reminders.dart';
 import '../models/leave_reason.dart';
 import '../models/leave_status.dart';
 import '../models/qr_scan_result.dart';
@@ -23,6 +24,7 @@ class LeaveService {
   //Obtiene los datos y el estado de salida del usuario autenticado
   //(el item se identifica por la sesión, no hace falta enviarlo)
   Future<LeaveStatus?> fetchLeaveStatus() async {
+    final revision = LeaveReminders.beginStatusCheck();
     final Response response;
     try {
       response = await _dio.get(
@@ -32,12 +34,27 @@ class LeaveService {
     } catch (e) {
       return null;
     }
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      await LeaveReminders.syncStatus(
+        revision: revision,
+        isOutside: false,
+        leftAt: null,
+        serverNow: _apiClient.serverNow(),
+      );
+    }
     ApiResponses.throwIfUnauthorized(response);
     if (response.statusCode != 200) return null;
 
     final Map<String, dynamic> responseData = response.data;
 
-    return LeaveStatus.fromJson(responseData);
+    final status = LeaveStatus.fromJson(responseData);
+    await LeaveReminders.syncStatus(
+      revision: revision,
+      isOutside: status.isLeave,
+      leftAt: DateTime.tryParse(status.dateLeave ?? ''),
+      serverNow: _apiClient.serverNow(),
+    );
+    return status;
   }
 
   //Salidas y minutos fuera entre dos fechas (ambas incluidas); null si falla.
@@ -126,7 +143,9 @@ class LeaveService {
         'No se pudo procesar el código QR.',
       );
     }
-    return QrScanResult.fromJson(data);
+    final result = QrScanResult.fromJson(data);
+    if (result.action == 'showHome') await LeaveReminders.clear();
+    return result;
   }
 
   //Obtiene las razones de salida de un predio especifico
@@ -180,5 +199,6 @@ class LeaveService {
         'No se pudo registrar la salida. Intenta nuevamente.',
       );
     }
+    await LeaveReminders.confirmed();
   }
 }

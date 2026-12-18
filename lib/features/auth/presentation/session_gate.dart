@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/network/api_exceptions.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_text_styles.dart';
 import '../../../core/widgets/app_logo.dart';
@@ -23,7 +24,7 @@ class SessionGate extends StatefulWidget {
 
 class _SessionGateState extends State<SessionGate> {
   late final AuthService _authService = widget.authService ?? AuthService();
-  bool _hasNetworkError = false;
+  String? _errorMessage;
 
   @override
   void initState() {
@@ -34,14 +35,18 @@ class _SessionGateState extends State<SessionGate> {
   // Usa /auth/me (no depende del sistema externo de salidas): si ese sistema
   // falla, la sesión sigue siendo válida y no se debe mandar al login.
   Future<void> _check() async {
-    setState(() => _hasNetworkError = false);
+    setState(() => _errorMessage = null);
     try {
       final hasSession = await _authService.hasActiveSession();
       if (!mounted) return;
       _goTo(hasSession ? const HomePage() : const LoginPage());
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
-      setState(() => _hasNetworkError = true);
+      setState(() {
+        _errorMessage = error is ApiRequestException
+            ? error.message
+            : 'Intenta nuevamente en unos minutos.';
+      });
     }
   }
 
@@ -54,11 +59,14 @@ class _SessionGateState extends State<SessionGate> {
 
   @override
   Widget build(BuildContext context) {
+    final errorMessage = _errorMessage;
     return Scaffold(
       backgroundColor: AppColors.lightBg,
       body: SafeArea(
         child: Center(
-          child: _hasNetworkError ? _buildError() : _buildLoading(),
+          child: errorMessage == null
+              ? _buildLoading()
+              : _buildError(errorMessage),
         ),
       ),
     );
@@ -75,7 +83,7 @@ class _SessionGateState extends State<SessionGate> {
     );
   }
 
-  Widget _buildError() {
+  Widget _buildError(String message) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 32),
       child: Column(
@@ -89,11 +97,7 @@ class _SessionGateState extends State<SessionGate> {
             style: AppText.body.copyWith(color: Colors.grey.shade700),
           ),
           const SizedBox(height: 4),
-          Text(
-            'Revisa tu conexión e inténtalo de nuevo',
-            textAlign: TextAlign.center,
-            style: AppText.caption,
-          ),
+          Text(message, textAlign: TextAlign.center, style: AppText.caption),
           const SizedBox(height: 20),
           AppPrimaryButton(
             label: 'Reintentar',
