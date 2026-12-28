@@ -19,12 +19,19 @@ class _PhoneLocation extends GeolocatorPlatform {
   var accuracy = LocationAccuracyStatus.precise;
   var prompts = 0;
   var precisionPrompts = 0;
+  Completer<void>? permissionWait;
 
   @override
   Future<bool> isLocationServiceEnabled() async => enabled;
 
   @override
-  Future<LocationPermission> checkPermission() async => permission;
+  Future<LocationPermission> checkPermission() async {
+    final current = permission;
+    final wait = permissionWait;
+    permissionWait = null;
+    if (wait != null) await wait.future;
+    return current;
+  }
 
   @override
   Future<LocationPermission> requestPermission() async {
@@ -57,9 +64,13 @@ void main() {
 
   final permissionError = throwsA(
     isA<LocationException>().having(
-      (e) => e.message,
-      'mensaje',
-      contains('ajustes'),
+      (e) => e.issue,
+      'tipo de problema',
+      isIn([
+        LocationIssue.permissionDenied,
+        LocationIssue.permissionBlocked,
+        LocationIssue.precision,
+      ]),
     ),
   );
 
@@ -156,6 +167,69 @@ void main() {
       expect(phone.prompts, 1);
     },
   );
+
+  testWidgets('permite solicitar de nuevo el permiso denegado', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => LocationGate(child: child!),
+        home: const Scaffold(body: Text('Sesión')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(phone.prompts, 1);
+    expect(find.text('Solicitar permiso de ubicación'), findsOneWidget);
+    phone.selection = LocationPermission.whileInUse;
+    await tester.tap(find.text('Solicitar permiso de ubicación'));
+    await tester.pumpAndSettle();
+    expect(phone.prompts, 2);
+    expect(find.text('Sesión'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('recupera la sesión al volver de ajustes con ubicación precisa', (
+    tester,
+  ) async {
+    phone.permission = LocationPermission.whileInUse;
+    phone.accuracy = LocationAccuracyStatus.reduced;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => LocationGate(child: child!),
+        home: const Scaffold(body: Text('Sesión')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Activa la ubicación precisa'), findsOneWidget);
+    phone.accuracy = LocationAccuracyStatus.precise;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Sesión'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('repite la comprobación si vuelve de ajustes mientras espera', (
+    tester,
+  ) async {
+    FlutterSecureStorage.setMockInitialValues({
+      'location_permission_requested': 'true',
+    });
+    final wait = Completer<void>();
+    phone.permissionWait = wait;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => LocationGate(child: child!),
+        home: const Scaffold(body: Text('Sesión')),
+      ),
+    );
+    await tester.pump();
+    phone.permission = LocationPermission.whileInUse;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    wait.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Sesión'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   test(
     'respeta el permiso de una instalación anterior y guía sobre la precisión',

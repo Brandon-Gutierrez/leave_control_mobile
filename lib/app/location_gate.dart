@@ -22,9 +22,11 @@ class _LocationGateState extends State<LocationGate>
     with WidgetsBindingObserver {
   final _location = LocationService();
   StreamSubscription<ServiceStatus>? _changes;
-  Timer? _gpsRecheck;
+  Timer? _recheck;
   LocationException? _problem;
   bool _checking = false;
+  bool _checkAgain = false;
+  bool _requestAgain = false;
   bool _started = false;
   bool _foreground = true;
 
@@ -42,38 +44,52 @@ class _LocationGateState extends State<LocationGate>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
-    _gpsRecheck?.cancel();
+    _recheck?.cancel();
     if (_foreground) unawaited(_check());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _gpsRecheck?.cancel();
+    _recheck?.cancel();
     unawaited(_changes?.cancel());
     super.dispose();
   }
 
-  Future<void> _check() async {
-    if (_checking || !mounted || !_foreground) return;
-    _gpsRecheck?.cancel();
+  Future<void> _check({bool requestPermission = false}) async {
+    if (!mounted || !_foreground) return;
+    if (_checking) {
+      _checkAgain = true;
+      _requestAgain = _requestAgain || requestPermission;
+      return;
+    }
+    _recheck?.cancel();
     _checking = true;
     LocationException? problem;
-    try {
-      await _location.ensureAccess();
-    } on LocationException catch (e) {
-      problem = e;
-    } catch (_) {
-      problem = LocationException(
-        'No se pudo comprobar el permiso de ubicación.',
-      );
-    } finally {
-      _checking = false;
-    }
-    if (!mounted) return;
-    // Algunos equipos no notifican la activación antes del primer permiso.
-    if (problem?.gpsDisabled == true && _foreground) {
-      _gpsRecheck = Timer(const Duration(seconds: 2), _check);
+    do {
+      _checkAgain = false;
+      problem = null;
+      final shouldRequest = requestPermission || _requestAgain;
+      requestPermission = false;
+      _requestAgain = false;
+      try {
+        if (shouldRequest) {
+          await _location.requestLocationPermission();
+        }
+        await _location.ensureAccess();
+      } on LocationException catch (e) {
+        problem = e;
+      } catch (_) {
+        problem = LocationException(
+          'No se pudo comprobar la ubicación. Intenta de nuevo.',
+        );
+      }
+    } while (_checkAgain && mounted && _foreground);
+    _checking = false;
+    if (!mounted || !_foreground) return;
+    // Algunos equipos no notifican todos los cambios de ubicación.
+    if (problem != null && problem.issue != LocationIssue.unavailable) {
+      _recheck = Timer(const Duration(seconds: 2), _check);
     }
     setState(() {
       _problem = problem;
@@ -83,20 +99,23 @@ class _LocationGateState extends State<LocationGate>
 
   Future<void> _openSettings() async {
     try {
-      if (_problem?.gpsDisabled == true) {
-        await Geolocator.openLocationSettings();
-      } else {
-        await Geolocator.openAppSettings();
-      }
+      final opened = _problem?.gpsDisabled == true
+          ? await Geolocator.openLocationSettings()
+          : await Geolocator.openAppSettings();
+      if (!opened) _settingsUnavailable();
     } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _problem = LocationException(
-          'Abre Ajustes del teléfono y activa la ubicación precisa para Salidas Temporales.',
-          gpsDisabled: _problem?.gpsDisabled ?? false,
-        );
-      });
+      _settingsUnavailable();
     }
+  }
+
+  void _settingsUnavailable() {
+    if (!mounted) return;
+    setState(() {
+      _problem = LocationException(
+        'No se pudieron abrir los ajustes. Abre Ajustes del teléfono y revisa la ubicación de Salidas Temporales.',
+        issue: _problem?.issue ?? LocationIssue.unavailable,
+      );
+    });
   }
 
   @override
@@ -133,12 +152,20 @@ class _LocationGateState extends State<LocationGate>
                               const SizedBox(height: 16),
                               Text(
                                 'Se requiere tu ubicación',
-                                style: Theme.of(context).textTheme.titleLarge,
+                                style: Theme.of(context).textTheme.titleLarge
+                                    ?.copyWith(
+                                      color: AppColors.darkText,
+                                      fontWeight: FontWeight.w700,
+                                    ),
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 12),
                               Text(
                                 problem.message,
+                                style: const TextStyle(
+                                  color: AppColors.info,
+                                  fontSize: 16,
+                                ),
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 24),
@@ -148,6 +175,15 @@ class _LocationGateState extends State<LocationGate>
                                     : 'Abrir ajustes de la app',
                                 onPressed: _openSettings,
                               ),
+                              if (problem.issue ==
+                                  LocationIssue.permissionDenied)
+                                TextButton(
+                                  onPressed: () =>
+                                      _check(requestPermission: true),
+                                  child: const Text(
+                                    'Solicitar permiso de ubicación',
+                                  ),
+                                ),
                               TextButton(
                                 onPressed: _check,
                                 child: const Text('Volver a comprobar'),

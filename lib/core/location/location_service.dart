@@ -51,11 +51,20 @@ enum LocationReadiness {
   off,
 }
 
+enum LocationIssue {
+  serviceDisabled,
+  permissionDenied,
+  permissionBlocked,
+  precision,
+  unavailable,
+}
+
 /// Se lanza cuando no se puede obtener una ubicación confiable.
 class LocationException implements Exception {
   final String message;
-  final bool gpsDisabled;
-  LocationException(this.message, {this.gpsDisabled = false});
+  final LocationIssue issue;
+  LocationException(this.message, {this.issue = LocationIssue.unavailable});
+  bool get gpsDisabled => issue == LocationIssue.serviceDisabled;
 
   @override
   String toString() => message;
@@ -133,7 +142,7 @@ class LocationService {
   static const goodAccuracyMeters = 30.0;
   static const _maxClockLead = Duration(seconds: 5);
   static final _storage = StorageService();
-  static Future<bool>? _permissionCheck;
+  static Future<LocationPermission>? _permissionCheck;
 
   final PositionFeed _feed;
   final DateTime Function() _now;
@@ -167,11 +176,13 @@ class LocationService {
       permission == LocationPermission.whileInUse ||
       permission == LocationPermission.always;
 
-  static Future<bool> _hasPermissionForCapture() async {
+  static Future<LocationPermission> _permissionForCapture({
+    bool requestAgain = false,
+  }) async {
     final pending = _permissionCheck;
     if (pending != null) return pending;
 
-    final check = _checkOrRequestPermission();
+    final check = _checkOrRequestPermission(requestAgain: requestAgain);
     _permissionCheck = check;
     try {
       return await check;
@@ -180,19 +191,36 @@ class LocationService {
     }
   }
 
-  static Future<bool> _checkOrRequestPermission() async {
+  static Future<LocationPermission> _checkOrRequestPermission({
+    required bool requestAgain,
+  }) async {
     final permission = await Geolocator.checkPermission();
+    // Solo vuelve a mostrar la solicitud cuando el usuario lo pide.
+    if (requestAgain && permission == LocationPermission.denied) {
+      return Geolocator.requestPermission();
+    }
     if (await _storage.hasRequestedLocationPermission()) {
-      return _isGranted(permission);
+      return permission;
     }
 
-    if (permission == LocationPermission.unableToDetermine) return false;
+    if (permission == LocationPermission.unableToDetermine) return permission;
     // Adopta también el permiso concedido con una versión anterior de la app.
     await _storage.rememberLocationPermissionRequest();
     if (permission == LocationPermission.denied) {
-      return _isGranted(await Geolocator.requestPermission());
+      return Geolocator.requestPermission();
     }
-    return _isGranted(permission);
+    return permission;
+  }
+
+  /// Solicita el permiso por una acción explícita del usuario.
+  Future<void> requestLocationPermission() async {
+    final permission = await _permissionForCapture(requestAgain: true);
+    if (permission == LocationPermission.deniedForever) {
+      throw LocationException(
+        'Permite la ubicación mientras usas Salidas Temporales desde los ajustes de la app.',
+        issue: LocationIssue.permissionBlocked,
+      );
+    }
   }
 
   /// iOS no informa de VPN a través de connectivity_plus: se consulta al código nativo.
@@ -202,13 +230,23 @@ class LocationService {
     if (!await Geolocator.isLocationServiceEnabled()) {
       throw LocationException(
         'Activa la ubicación (GPS) de tu teléfono para continuar.',
-        gpsDisabled: true,
+        issue: LocationIssue.serviceDisabled,
       );
     }
 
-    if (!await _hasPermissionForCapture()) {
+    final permission = await _permissionForCapture();
+    if (!_isGranted(permission)) {
       throw LocationException(
-        'En los ajustes de Salidas Temporales, permite la ubicación mientras usas la app.',
+        permission == LocationPermission.deniedForever
+            ? 'Permite la ubicación mientras usas Salidas Temporales desde los ajustes de la app.'
+            : permission == LocationPermission.unableToDetermine
+            ? 'No se pudo determinar el permiso. Revisa la ubicación en los ajustes de la app.'
+            : 'Permite la ubicación mientras usas Salidas Temporales para continuar.',
+        issue:
+            permission == LocationPermission.deniedForever ||
+                permission == LocationPermission.unableToDetermine
+            ? LocationIssue.permissionBlocked
+            : LocationIssue.permissionDenied,
       );
     }
 
@@ -373,6 +411,7 @@ class LocationService {
     if (accuracy == LocationAccuracyStatus.reduced) {
       throw LocationException(
         'Activa la ubicación precisa para esta app en los ajustes del teléfono y vuelve a intentar.',
+        issue: LocationIssue.precision,
       );
     }
   }
